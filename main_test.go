@@ -743,3 +743,40 @@ func TestGitCmdTimeoutReleasesLocks(t *testing.T) {
 		t.Error("index.lock was left behind after the timeout")
 	}
 }
+
+func TestGitPullTimeoutDoesNotStopCheckout(t *testing.T) {
+
+	_, cloneA, cloneB := initBareAndClones(t)
+
+	// Each .slow file takes 2s to check out, longer than the shortened timeout
+	attrs := filepath.Join(cloneB, ".git", "info", "attributes")
+	if err := os.MkdirAll(filepath.Dir(attrs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(attrs, []byte("*.slow filter=slow\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, cloneB, "config", "filter.slow.smudge", "sleep 2; cat")
+
+	commitAndPush(t, cloneA, "a.slow", "a")
+
+	old := gitTimeout
+	gitTimeout = time.Second
+	t.Cleanup(func() { gitTimeout = old })
+
+	updated, skipped, err := gitPull(rowItem{path: cloneB})
+	if err != nil {
+		t.Fatalf("expected the pull to finish its checkout, got: %v", err)
+	}
+	if skipped != "" || !updated {
+		t.Errorf("expected updated=true and no skip reason, got updated=%v skipped=%q", updated, skipped)
+	}
+
+	out, err := exec.Command("git", "-C", cloneB, "status", "--porcelain").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 0 {
+		t.Errorf("expected a clean working tree after the pull, got:\n%s", out)
+	}
+}
