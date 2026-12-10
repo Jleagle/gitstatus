@@ -12,7 +12,9 @@ import (
 	"time"
 )
 
-const gitTimeout = 10 * time.Second
+// gitTimeout limits each git command that can wait on the network or a lock.
+// A variable so tests can shorten it
+var gitTimeout = 10 * time.Second
 
 // gitCmd runs git in its own session so a timeout also stops ssh, whose orphan
 // would hold the output pipes open; with no tty ssh fails instead of prompting.
@@ -94,19 +96,46 @@ const (
 )
 
 // gitPull fast-forwards the repo if git can do so without touching local
-// changes, returning whether files were pulled down or why it was skipped
+// changes, returning whether files were pulled down or why it was skipped.
+// Only the fetch has a timeout: stopping the merge part way leaves the working
+// tree with some of the new files while HEAD and the index stay on the old
+// commit, and those files then show as local changes
 func gitPull(row rowItem) (updated bool, skipped string, err error) {
+
+	remote, merge, ok := gitUpstream(row.path)
+	if !ok {
+		//goland:noinspection GoErrorStringFormat
+		return false, "", errors.New("No upstream branch")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
 
-	// pull.rebase=false forces the merge path; with a rebase config git refuses
-	// any pull on a dirty tree, even one that fast-forwards cleanly
-	b, err := gitCmd(ctx, "-C", row.path, "-c", "pull.rebase=false", "pull", "--ff-only").Output()
+	_, err = gitCmd(ctx, "-C", row.path, "fetch", remote, merge).Output()
 
 	if ctx.Err() != nil {
 		return false, "", fmt.Errorf("timed out after %s", gitTimeout)
 	}
+
+	if exitError, ok := errors.AsType[*exec.ExitError](err); ok {
+		stderr := string(exitError.Stderr)
+		if strings.Contains(stderr, "couldn't find remote ref") {
+			if !hasLocalCommits(row.path) {
+				// Cloned from an empty remote, nothing to pull
+				return false, "", nil
+			}
+			//goland:noinspection GoErrorStringFormat
+			return false, "", errors.New("Remote branch does not exist")
+		}
+		if strings.TrimSpace(stderr) == "" {
+			return false, "", err
+		}
+		return false, "", errors.New(stderr)
+	} else if err != nil {
+		return false, "", err
+	}
+
+	b, err := gitCmd(context.Background(), "-C", row.path, "merge", "--ff-only", "FETCH_HEAD").Output()
 
 	if exitError, ok := errors.AsType[*exec.ExitError](err); ok {
 		stderr := string(exitError.Stderr)
@@ -117,13 +146,6 @@ func gitPull(row rowItem) (updated bool, skipped string, err error) {
 			return false, skipUntracked, nil
 		case strings.Contains(stderr, "Not possible to fast-forward"):
 			return false, skipDiverged, nil
-		case strings.Contains(stderr, "but no such ref was fetched"):
-			if !hasLocalCommits(ctx, row.path) {
-				// Cloned from an empty remote, nothing to pull
-				return false, "", nil
-			}
-			//goland:noinspection GoErrorStringFormat
-			return false, "", errors.New("Remote branch does not exist")
 		}
 		if strings.TrimSpace(stderr) == "" {
 			return false, "", err
@@ -141,7 +163,36 @@ func gitPull(row rowItem) (updated bool, skipped string, err error) {
 	return strings.Contains(string(b), "changed"), "", nil
 }
 
+// gitUpstream gets the remote and remote ref that the checked out branch pulls from
+func gitUpstream(repoPath string) (remote, merge string, ok bool) {
+
+	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
+	defer cancel()
+
+	b, err := gitCmd(ctx, "-C", repoPath, "symbolic-ref", "-q", "--short", "HEAD").Output()
+	if err != nil {
+		return "", "", false
+	}
+	branch := string(bytes.TrimSpace(b))
+
+	r, err := gitCmd(ctx, "-C", repoPath, "config", "--get", "branch."+branch+".remote").Output()
+	if err != nil {
+		return "", "", false
+	}
+	m, err := gitCmd(ctx, "-C", repoPath, "config", "--get", "branch."+branch+".merge").Output()
+	if err != nil {
+		return "", "", false
+	}
+
+	remote, merge = string(bytes.TrimSpace(r)), string(bytes.TrimSpace(m))
+	return remote, merge, remote != "" && merge != ""
+}
+
 // hasLocalCommits reports whether HEAD points at a commit (false in a clone of an empty repo)
-func hasLocalCommits(ctx context.Context, repoPath string) bool {
+func hasLocalCommits(repoPath string) bool {
+
+	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
+	defer cancel()
+
 	return gitCmd(ctx, "-C", repoPath, "rev-parse", "--verify", "-q", "HEAD").Run() == nil
 }
